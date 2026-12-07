@@ -76,11 +76,24 @@ fn model_present(dir: &Path) -> bool {
     dir.join("vocab.txt").is_file() && dir.join("encoder-model.int8.onnx").is_file() && dir.join("decoder_joint-model.int8.onnx").is_file()
 }
 
+/// The one ONNX Runtime environment in this helper: ort allows only one per process, and the speech engine and voice
+/// match (voiceprint.rs) both make sessions in it. Made on first use and kept for the life of the helper.
+fn ort_env() -> Result<parakeet_rs::ort::environment::Environment, String> {
+    static ENV: Mutex<Option<parakeet_rs::ort::environment::Environment>> = Mutex::new(None);
+    let mut slot = ENV.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(env) = slot.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = parakeet_rs::ort::init().with_name("jarvis-voice").build().map_err(|e| e.to_string())?;
+    *slot = Some(env.clone());
+    Ok(env)
+}
+
 fn load_model(dir: &Path) -> Result<ParakeetTDT, String> {
     // Half the cores: quick enough to read a minute of speech in a second or two, without starving the PC.
     let threads = thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 8);
     let t0 = Instant::now();
-    let env = parakeet_rs::ort::init().with_name("jarvis-voice").build().map_err(|e| e.to_string())?;
+    let env = ort_env()?;
     let config = ExecutionConfig::new().with_environment(env).with_intra_threads(threads);
     let mut asr = ParakeetTDT::from_pretrained(dir, Some(config)).map_err(|e| e.to_string())?;
     // One short warm-up run, so the first real request doesn't pay for ONNX Runtime's setup.
@@ -1283,6 +1296,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_and_voice_match_share_one_ort_environment() {
+        // ort refuses a second environment in one process ("only one environment is allowed per process").
+        assert!(ort_env().is_ok());
+        assert!(ort_env().is_ok(), "a second caller gets the same environment, not an error");
+    }
 
     // A Voice with a stand-in engine (the test reads its jobs) and a short WAV in place of the microphone.
     fn voice() -> (Voice, Receiver<Job>, PathBuf) {

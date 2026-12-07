@@ -102,7 +102,8 @@ struct Model {
 impl Model {
     fn load(path: &Path) -> Result<Model, String> {
         let t0 = Instant::now();
-        let env = ort::init().with_name("jarvis-voice-match").build().map_err(|e| e.to_string())?;
+        // The speech engine's environment: a second one in the same process fails to build.
+        let env = crate::ort_env()?;
         // Two threads: a second of speech reads in a few tens of milliseconds without crowding the speech engine.
         let config = parakeet_rs::ExecutionConfig::new().with_environment(env).with_intra_threads(2);
         let session = config.build_session(path).map_err(|e| e.to_string())?;

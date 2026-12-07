@@ -1,6 +1,13 @@
 {
   "updates": [
     {
+      "version": "0.2.15",
+      "date": "2026-12-08",
+      "items": [
+        { "kind": "fixed", "title": "Voice match on Windows", "text": "Recording voice samples works now: the voice model loads beside the speech one." }
+      ]
+    },
+    {
       "version": "0.2.14",
       "date": "2026-12-08",
       "items": [
