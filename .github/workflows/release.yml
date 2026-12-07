@@ -359,7 +359,7 @@ jobs:
             if (api[linux] && fs.existsSync("sigs/" + linux + ".sig")) platforms["linux-x86_64"] = linux;
             else console.log("No Linux AppImage on this release: latest.json leaves Linux out.");
             const out = { version: VER, notes: `Jarvis ${VER}`, pub_date: new Date().toISOString(), platforms: {} };
-            // This fork builds only some platforms: leave out any whose file or signature isn't on the release.
+            // This fork builds only some platforms: leave out any whose file or signature is not on the release.
             for (const [k, f] of Object.entries(platforms)) {
               if (!api[f] || !fs.existsSync("sigs/" + f + ".sig")) { console.log(`${f} is not on the release: latest.json leaves ${k} out.`); continue; }
               out.platforms[k] = { signature: sig(f + ".sig"), url: link(f) };
