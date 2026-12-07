@@ -1,6 +1,6 @@
 [package]
 name = "jarvis"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Jarvis: an AI desktop companion (based on Roamies)"
