@@ -35,7 +35,8 @@ import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions,
 import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
-import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { cancelHighlightOpen, createLiveCall, ECHO, lookAtArea, openForHighlight } from './livecall.mjs';
+import { createVoiceMatch } from './voicematch.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -679,6 +680,7 @@ const userName = (() => {
 let turnVoice = null;
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
+  voiceMatch: process.platform === 'win32' && VOICE_OK ? { learn: (n) => voiceMatch.learn(n), status: () => voiceMatch.status(), forget: () => voiceMatch.forget() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
   ui: (m) => { if (!liveCall.holdDraw(m)) ui(m); },
@@ -801,6 +803,7 @@ function anim(name, args = {}) {
     case 'forget_fact': return { tool: 'write', variant: 'crumble', label: 'forgetting', detail: 'that' };
     case 'start_focus': return { tool: 'run', variant: 'progress', label: 'focusing', detail: `${args.minutes ?? 25} min` };
     case 'stop_focus': return { tool: 'run', variant: 'ok', label: 'ending', detail: 'focus' };
+    case 'learn_voice': return { tool: 'run', variant: 'progress', label: 'learning', detail: 'your voice' };
     case 'snooze_reminder': return { tool: 'write', variant: 'edit', label: 'snoozing', detail: String(args.until ?? '10 min').slice(0, 20) };
     case 'update_commitment': return { tool: 'write', variant: 'edit', label: 'updating', detail: 'a reminder' };
     case 'add_connection': return { tool: 'web', variant: 'fetch', label: 'connecting', detail: String(args.name ?? args.import_from ?? 'an app').slice(0, 24) };
@@ -1431,13 +1434,18 @@ const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+// Voice match (voicematch.mjs), made below with the voice settings: once it's on, only his voice cuts her off in a call.
+let voiceMatch = null;
 const liveCall = createLiveCall({
+  matchOn: () => !!voiceMatch?.on,
   makeBrain: async (emit) => {
     const [key] = await voiceKey('gemini').catch(() => [null]);
     return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
   },
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
+  // No echo cancellation off the Mac: her voice from the speakers mustn't count as him cutting in (livecall.mjs, ECHO).
+  ...(MAC ? {} : { echoGate: true, cutIn: ECHO.cutIn }),
   hangUpHint: () => (HOTKEYS_OK ? `tap ${talkWords()} or Esc to hang up` : ''),
   newTurn: startRequest,
   log: logLine,
@@ -2360,14 +2368,26 @@ function panelState() {
 const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
 const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
-// Live mode on the Mac runs the helper even with Classic talking off: a call needs its chord and its mic, not the
+// Live mode on the Mac and Windows runs the helper even with Classic talking off: a call needs its chord and its mic, not the
 // speech model (in Live the helper has no takes; its wake word opens a call, live_wake).
-const liveTalk = () => MAC && voiceModeOf(config) === 'live';
+const liveTalk = () => (MAC || WIN) && voiceModeOf(config) === 'live';
 const voiceConfig = () => {
   send({ type: 'voice_config', enabled: VOICE_OK && (liveTalk() || (config.voice && voiceReady())), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', live: voiceModeOf(config) === 'live', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
+
+// Voice match (voicematch.mjs, Windows): his voice learnt from spoken samples, so in a Live call on speakers only he
+// cuts her off. The samples stay in the data folder; a (re)started voice helper gets the model and his voiceprint.
+voiceMatch = createVoiceMatch({
+  send: (m) => send(m), ask: (o, s) => ask(o, s), file: path.join(DATA_DIR, 'voiceprint.json'),
+  log: (...a) => console.error('[voicematch]', ...a),
+  // Never record her own voice: a sample waits until the reply has been said.
+  quiet: () => !wakeHeld,
+  busyWith: () => (!(VOICE_OK && (liveTalk() || (config.voice && voiceReady())))
+    ? "Voice isn't on yet (or its speech model is still downloading), so the mic can't record samples: switch voice on first."
+    : liveCall.open ? 'A Live call has the mic right now: hang up, then ask again.' : null),
+});
 
 // Progress goes to the setup guide often and to the tray menu now and then.
 let modelShownAt = 0, modelMenuAt = 0;
@@ -2418,14 +2438,14 @@ function onVoice(m) {
     onSpoken(m.text.trim(), m.area);
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
-  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
+  else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); if (WIN) voiceMatch?.sync(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {
     if (m.code === 'live_mic') {
-      if (m.reason === 'permission') openUrl(`x-apple.systempreferences:com.apple.preference.security?${PRIVACY.microphone}`);
+      if (m.reason === 'permission') openUrl(MAC ? `x-apple.systempreferences:com.apple.preference.security?${PRIVACY.microphone}` : 'ms-settings:privacy-microphone');
       if (m.message) problem('hearing', `live_mic: ${m.message}`);
-      return liveCall.fail(m.reason === 'permission' ? 'mic_permission' : 'mic', m.reason);
+      return liveCall.fail(m.reason === 'permission' ? (MAC ? 'mic_permission' : 'mic_permission_win') : 'mic', m.reason);
     }
     if (m.code === 'nothing_heard' && snap) { snap.waitingVoice = false; return; }
     if (m.code === 'model_missing') startVoiceDownload();
@@ -3013,6 +3033,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
+  else if (m.type === 'voice_match' || m.type === 'voice_sample') voiceMatch?.onHelper(m);
+  else if (m.type === 'voice_me') liveCall.me(m.score);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {

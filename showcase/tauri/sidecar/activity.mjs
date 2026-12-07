@@ -28,6 +28,7 @@ export function describe(name, args = {}) {
     case 'forget_fact': return ['Forgetting it', 'Forgot it'];
     case 'start_focus': return ['Starting a focus block', 'Started a focus block'];
     case 'stop_focus': return ['Ending the focus block', 'Ended the focus block'];
+    case 'learn_voice': return ['Learning your voice', 'Started learning your voice'];
     case 'snooze_reminder': return ['Snoozing a reminder', 'Snoozed a reminder'];
     case 'use_skill': return [`Following ${short(args.name)}`, `Followed ${short(args.name)}`];
     case 'save_skill': return [`Learning ${short(args.name)}`, `Learned: ${short(args.name)}`];

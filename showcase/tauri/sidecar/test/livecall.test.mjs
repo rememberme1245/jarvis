@@ -383,8 +383,8 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(voiceRs, /Some\("live_wake"\) => Some\(json!\(\{ "type": "live_wake" \}\)\)/, 'Rust passes live_wake on to the sidecar');
   assert.match(src, /m\.type === 'live_hangup'\) \{ if \(!liveCall\.hangUp\(m\.via === 'esc' \? 'esc' : 'tap'\)\) ui\(\{ kind: 'live', state: 'closed' \}\); \}/,
     "the overlay's Esc hangs up through the same path, and with no call left (a respawned sidecar) it still tells the overlay the call is closed so Esc is let go");
-  // Live mode starts the helper even with Classic talking off (macOS: the only helper with a Live mic).
-  assert.match(src, /const liveTalk = \(\) => MAC && voiceModeOf\(config\) === 'live';/);
+  // Live mode starts the helper even with Classic talking off (macOS and Windows: the helpers with a Live mic).
+  assert.match(src, /const liveTalk = \(\) => \(MAC \|\| WIN\) && voiceModeOf\(config\) === 'live';/);
   assert.match(src, /type: 'voice_config', enabled: VOICE_OK && \(liveTalk\(\) \|\| \(config\.voice && voiceReady\(\)\)\),/);
   // One source for the helper's live mode: voice_config. A restarted helper is sent the whole config again.
   assert.match(src, /m\.type === 'voice_ready'\) \{[^\n]*voiceConfig\(\);/);

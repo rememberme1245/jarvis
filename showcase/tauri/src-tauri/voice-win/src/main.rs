@@ -21,6 +21,7 @@
 mod audio;
 mod ink;
 mod keys;
+mod voiceprint;
 mod wake;
 
 use audio::{MicError, Sink, Source};
@@ -57,6 +58,8 @@ pub enum Ev {
     AudioFailed(MicError),
     Text { take: u64, text: String, last: bool, wake: bool },
     EngineFailed(String),
+    /// Voice match's answers (voiceprint.rs).
+    Voiceprint(voiceprint::Out),
 }
 
 // ---------- transcription (its own thread: loading and reading never stall the hotkey loop) ----------
@@ -163,6 +166,16 @@ const WAKE_PREROLL: f64 = 0.3;
 const WAKE_PAUSE: f64 = 0.7;
 const WAKE_LONGEST: f64 = 2.5;
 const WAKE_COOLDOWN: f64 = 2.0;
+// Live mode: the call's mic goes out in pieces of at least this many samples (40 ms).
+const LIVE_CHUNK: usize = 640;
+// Voice match: a sample ends this long after the last words (or at the longest), or unheard when nothing is said. In a
+// call the mic's last second is scored now and then, while there's sound in it.
+const SAMPLE_PAUSE: f64 = 1.0;
+const SAMPLE_NOTHING: f64 = 8.0;
+const SAMPLE_LONGEST: f64 = 12.0;
+const SCORE_WINDOW: usize = RATE as usize;
+const SCORE_EVERY: f64 = 0.2;
+const SCORE_RMS: f32 = 0.01;
 
 /// The room's steady noise on the level scale, so background noise (a fan, a TV, a busy room) doesn't count as talking
 /// and keep a hands-free take open (#64). It starts at the take's first reading, falls almost at once to a quieter
@@ -198,6 +211,14 @@ impl NoiseFloor {
 /// What was said, ignoring case and punctuation: a re-read that only moves a comma isn't new words.
 fn words(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A voice sample being recorded for voice match: its own mic stream, from Record until a pause after the words.
+struct Sample {
+    buf: Arc<Mutex<Vec<f32>>>,
+    _src: Source,
+    started: f64,
+    spoke: bool,
 }
 
 struct Voice {
@@ -248,12 +269,27 @@ struct Voice {
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
+    // Live mode (a Gemini Live call): the chord's tap and the wake phrase open or hang up a call instead of a take, and
+    // while the call wants the mic (live_capture) it streams out as PCM lines from its own stream.
+    live_mode: bool,
+    live_wanted: bool,
+    live_buf: Arc<Mutex<Vec<f32>>>,
+    live_src: Option<Source>,
+    // Voice match (voiceprint.rs): its model thread; whether his voiceprint is set (then the call's mic is scored
+    // against it); a sample being recorded; the call's last second, and when it was last scored.
+    vp: Sender<voiceprint::Job>,
+    vp_thread: Option<thread::JoinHandle<()>>,
+    vp_print: bool,
+    sample: Option<Sample>,
+    live_hist: Vec<f32>,
+    score_at: f64,
     tx: Sender<Ev>,
     t0: Instant,
 }
 
 impl Voice {
     fn new(engine: Option<Sender<Job>>, test_audio: Option<PathBuf>, tx: Sender<Ev>) -> Voice {
+        let (vp, vp_thread) = voiceprint::spawn(tx.clone());
         Voice {
             phase: Phase::Idle,
             chord: keys::mask(&["control".into(), "option".into()]).expect("default chord"),
@@ -296,6 +332,16 @@ impl Voice {
             wake_reading: false,
             woke: false,
             wake_words: 0,
+            live_mode: false,
+            live_wanted: false,
+            live_buf: Arc::new(Mutex::new(Vec::new())),
+            live_src: None,
+            vp,
+            vp_thread: Some(vp_thread),
+            vp_print: false,
+            sample: None,
+            live_hist: Vec::new(),
+            score_at: 0.0,
             tx,
             t0: Instant::now(),
         }
@@ -320,7 +366,14 @@ impl Voice {
     fn tick(&mut self) {
         let now = self.now();
         self.tick_keys(now, keys::held());
-        self.ink.set_armed(matches!(self.phase, Phase::Armed | Phase::Holding), now);
+        if self.live_src.is_some() {
+            self.send_live();
+        }
+        if self.sample.is_some() {
+            self.tick_sample(now);
+        }
+        // Live: the talk chord never draws.
+        self.ink.set_armed(!self.live_mode && matches!(self.phase, Phase::Armed | Phase::Holding), now);
         self.ink.follow(now);
         match self.phase {
             Phase::Holding | Phase::HandsFree => self.maybe_read(now),
@@ -378,6 +431,12 @@ impl Voice {
                     log("not a talk: the chord was part of a shortcut");
                     self.cancel();
                     self.blocked = true;
+                } else if self.live_mode {
+                    // Live: letting go is a tap that opens or hangs up the call; holding just waits for it.
+                    if released {
+                        self.phase = Phase::Idle;
+                        emit(json!({ "type": "live_toggle" }));
+                    }
                 } else if released {
                     self.phase = Phase::HandsFree;
                     self.show_listening("handsfree", now);
@@ -437,7 +496,7 @@ impl Voice {
         self.read_len = 0;
         self.heard_len = 0;
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
-        if self.engine.is_some() && keys::mic_allowed() {
+        if self.engine.is_some() && keys::mic_allowed() && !self.live_mode {
             self.start_audio();
         }
     }
@@ -565,6 +624,11 @@ impl Voice {
         let now = self.now();
         if self.floor.is_voice(v, now) {
             self.voice_at = now;
+            if v > SPEECH_LEVEL {
+                if let Some(s) = self.sample.as_mut() {
+                    s.spoke = true;
+                }
+            }
             if self.phase == Phase::Wake && self.utter.is_none() {
                 let len = self.buf.lock().unwrap().len();
                 self.utter = Some(len.saturating_sub((WAKE_PREROLL * RATE as f64) as usize));
@@ -650,6 +714,9 @@ impl Voice {
     /// The talk shortcut where the keys can't be watched (`jarvis --talk`): the first one starts listening
     /// hands-free, the next one sends what was said (so does a pause).
     fn toggle(&mut self) {
+        if self.live_mode {
+            return emit(json!({ "type": "live_toggle" }));
+        }
         match self.phase {
             Phase::Idle | Phase::Wake => self.listen_now(None),
             Phase::Armed | Phase::Holding | Phase::HandsFree => {
@@ -698,7 +765,7 @@ impl Voice {
 
     // Never asks for anything: wake listening starts only once the model is there and the mic is allowed.
     fn wake_allowed(&mut self, now: f64) -> bool {
-        if !self.wake_on || self.wake_hold || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
+        if !self.wake_on || self.wake_hold || self.sample.is_some() || (self.live_mode && self.live_wanted) || self.engine.is_none() || now < self.wake_cooldown_until || now < self.wake_retry_at {
             return false;
         }
         if !keys::mic_allowed() {
@@ -795,6 +862,13 @@ impl Voice {
             return;
         };
         log(&format!("wake: heard the phrase (distance {})", scan.distance.unwrap_or(0)));
+        if self.live_mode {
+            // Live: no take; the app opens a call (as a tap would), and the call's mic takes over.
+            self.stop_wake();
+            self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
+            emit(json!({ "type": "live_wake" }));
+            return;
+        }
         let now = self.now();
         // Same mic, same buffer from where the phrase began: the rest of the sentence is already the take's start.
         let start = self.utter.take().unwrap_or(0);
@@ -815,6 +889,212 @@ impl Voice {
         self.heard_len = 0;
         self.best = rest;
         self.show_listening("wake", now);
+    }
+
+    // ---------- Live mode (the twin of livemic.swift and the Live parts of voice/main.swift) ----------
+
+    fn set_live_mode(&mut self, on: bool) {
+        if on == self.live_mode {
+            return;
+        }
+        if self.phase == Phase::Wake {
+            self.stop_wake();
+        } else if self.phase != Phase::Idle {
+            self.cancel();
+        }
+        if !on {
+            self.set_live_capture(false);
+        }
+        self.live_mode = on;
+        log(&format!("live mode {}", if on { "on" } else { "off" }));
+    }
+
+    /// The open call's mic. On, it streams {"type":"pcm","data":<base64>} lines (16 kHz, 16-bit little-endian, mono)
+    /// until off. There's no echo cancellation here, so the app keeps her voice from the speakers from counting as a
+    /// cut-in (livecall.mjs, echoGate).
+    fn set_live_capture(&mut self, on: bool) {
+        self.live_wanted = on;
+        if !on {
+            if self.live_src.take().is_some() {
+                log("live mic: off");
+            }
+            self.live_buf.lock().unwrap().clear();
+            self.live_hist.clear();
+            return;
+        }
+        if !self.live_mode {
+            return log("live capture refused: not in live mode");
+        }
+        if self.live_src.is_some() {
+            return;
+        }
+        self.stop_wake();
+        if !keys::mic_allowed() {
+            return emit(json!({ "type": "error", "code": "live_mic", "reason": "permission" }));
+        }
+        self.live_buf.lock().unwrap().clear();
+        let sink = Sink::new(self.live_buf.clone(), self.tx.clone());
+        let started = match &self.test_audio {
+            Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
+            None => audio::open_mic(sink),
+        };
+        match started {
+            Ok(src) => {
+                self.live_src = Some(src);
+                log("live mic: on");
+            }
+            Err(e) => {
+                log(&format!("live mic: {} ({})", e.detail, e.reason));
+                let reason = if e.reason == "blocked" { "permission" } else { "failed" };
+                emit(json!({ "type": "error", "code": "live_mic", "reason": reason, "message": e.detail }));
+            }
+        }
+    }
+
+    /// What the call's mic picked up since last time, once there's a piece's worth.
+    fn send_live(&mut self) {
+        let samples: Vec<f32> = {
+            let mut buf = self.live_buf.lock().unwrap();
+            if buf.len() < LIVE_CHUNK {
+                return;
+            }
+            buf.drain(..).collect()
+        };
+        if self.vp_print {
+            self.score_live(&samples);
+        }
+        emit(live_frame(&samples));
+    }
+
+    // ---------- voice match (voiceprint.rs; the app's side is voicematch.mjs) ----------
+
+    fn voice_match(&mut self, msg: &Value) {
+        match msg.get("op").and_then(Value::as_str) {
+            Some("model") => match msg.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let _ = self.vp.send(voiceprint::Job::Load(PathBuf::from(p)));
+                }
+                None => emit(json!({ "type": "voice_match", "ready": false, "error": "no model path" })),
+            },
+            Some("print") => {
+                let print: Option<Vec<f32>> = msg
+                    .get("print")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<f32>>())
+                    .filter(|v| !v.is_empty());
+                self.vp_print = print.is_some();
+                self.live_hist.clear();
+                log(if self.vp_print { "voice match: on" } else { "voice match: off" });
+                let _ = self.vp.send(voiceprint::Job::Print(print));
+            }
+            Some("sample") => self.start_sample(),
+            Some("cancel") => self.end_sample(Some("cancelled")),
+            _ => {}
+        }
+    }
+
+    /// Record one voice sample on its own mic stream (never while a take or a call has the mic).
+    fn start_sample(&mut self) {
+        if self.sample.is_some() {
+            return;
+        }
+        if self.live_src.is_some() || !matches!(self.phase, Phase::Idle | Phase::Wake) {
+            return emit(json!({ "type": "voice_sample", "error": "busy" }));
+        }
+        if !keys::mic_allowed() {
+            return emit(json!({ "type": "voice_sample", "error": "permission" }));
+        }
+        self.stop_wake();
+        self.floor = NoiseFloor::default();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink::new(buf.clone(), self.tx.clone());
+        let started = match &self.test_audio {
+            Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
+            None => audio::open_mic(sink),
+        };
+        match started {
+            Ok(src) => {
+                let now = self.now();
+                self.voice_at = now;
+                self.sample = Some(Sample { buf, _src: src, started: now, spoke: false });
+                log("voice match: recording a sample");
+            }
+            Err(e) => {
+                log(&format!("voice match mic: {} ({})", e.detail, e.reason));
+                let error = if e.reason == "blocked" { "permission" } else if e.reason == "busy" { "busy" } else { "failed" };
+                emit(json!({ "type": "voice_sample", "error": error }));
+            }
+        }
+    }
+
+    /// A sample ends on a pause after the words (or at the longest); nothing said for a while ends it unheard.
+    fn tick_sample(&mut self, now: f64) {
+        let Some((spoke, started)) = self.sample.as_ref().map(|s| (s.spoke, s.started)) else { return };
+        let age = now - started;
+        if !spoke && age >= SAMPLE_NOTHING {
+            self.end_sample(Some("nothing_heard"));
+        } else if (spoke && age >= 1.5 && now - self.voice_at >= SAMPLE_PAUSE) || age >= SAMPLE_LONGEST {
+            self.end_sample(None);
+        }
+    }
+
+    /// Ends the sample being recorded: with an error the app is told why; otherwise what was said goes to the model.
+    fn end_sample(&mut self, error: Option<&str>) {
+        let Some(sample) = self.sample.take() else { return };
+        let mut audio: Vec<f32> = std::mem::take(&mut *sample.buf.lock().unwrap());
+        drop(sample); // closes its mic
+        if let Some(error) = error {
+            log(&format!("voice match: sample {error}"));
+            return emit(json!({ "type": "voice_sample", "error": error }));
+        }
+        // Most of the quiet after the last words is left off.
+        let quiet = ((self.now() - self.voice_at - 0.3).max(0.0) * RATE as f64) as usize;
+        audio.truncate(audio.len().saturating_sub(quiet));
+        if audio.len() < voiceprint::MIN_AUDIO {
+            return emit(json!({ "type": "voice_sample", "error": "unreadable" }));
+        }
+        log(&format!("voice match: sample of {:.1}s", audio.len() as f64 / RATE as f64));
+        let _ = self.vp.send(voiceprint::Job::Sample(audio));
+    }
+
+    fn on_voiceprint(&self, out: voiceprint::Out) {
+        match out {
+            voiceprint::Out::Loaded(Ok(())) => emit(json!({ "type": "voice_match", "ready": true })),
+            voiceprint::Out::Loaded(Err(e)) => emit(json!({ "type": "voice_match", "ready": false, "error": e })),
+            voiceprint::Out::Sample(Ok(print)) => {
+                let print: Vec<f64> = print.iter().map(|&x| (x as f64 * 1e5).round() / 1e5).collect();
+                emit(json!({ "type": "voice_sample", "print": print }));
+            }
+            voiceprint::Out::Sample(Err(e)) => {
+                log(&format!("voice match: sample unreadable: {e}"));
+                emit(json!({ "type": "voice_sample", "error": "unreadable" }));
+            }
+            // Only while the call's mic is open: a late score after it closed means nothing.
+            voiceprint::Out::Score(s) => {
+                if self.live_src.is_some() {
+                    emit(json!({ "type": "voice_me", "score": (s as f64 * 100.0).round() / 100.0 }));
+                }
+            }
+        }
+    }
+
+    /// Voice match in a call: keeps the mic's last second and, while there's sound in it, has it scored against his
+    /// voiceprint now and then. The scores go to the app as voice_me lines (livecall.mjs only lets a high one cut in).
+    fn score_live(&mut self, samples: &[f32]) {
+        self.live_hist.extend_from_slice(samples);
+        if self.live_hist.len() > SCORE_WINDOW {
+            let cut = self.live_hist.len() - SCORE_WINDOW;
+            self.live_hist.drain(..cut);
+        }
+        let now = self.now();
+        if self.live_hist.len() < voiceprint::MIN_AUDIO || now - self.score_at < SCORE_EVERY {
+            return;
+        }
+        if voiceprint::rms(&self.live_hist[self.live_hist.len() - RATE as usize / 4..]) < SCORE_RMS {
+            return;
+        }
+        self.score_at = now;
+        let _ = self.vp.send(voiceprint::Job::Score(self.live_hist.clone()));
     }
 
     /// Returns true when Jarvis has gone (stdin closed) and the helper should exit.
@@ -844,6 +1124,10 @@ impl Voice {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
                 }
+                Some("live_mode") => self.set_live_mode(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("live_capture") => self.set_live_capture(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                // Voice match (voicematch.mjs): load its model, set or clear his voiceprint, record or stop a sample.
+                Some("voice_match") => self.voice_match(&msg),
                 // Muting the speakers while listening is macOS-only for now.
                 _ => {}
             },
@@ -851,7 +1135,13 @@ impl Voice {
             Ev::Level(v) => self.on_level(v),
             Ev::AudioFailed(e) => {
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
-                if self.phase == Phase::Wake {
+                if self.sample.is_some() {
+                    self.end_sample(Some("failed"));
+                } else if self.live_src.is_some() {
+                    // The call's mic: the app hangs up and offers Classic.
+                    self.live_src = None;
+                    emit(json!({ "type": "error", "code": "live_mic", "reason": "failed", "message": e.detail }));
+                } else if self.phase == Phase::Wake {
                     // Wake listening never bothers the user: it tries again later.
                     self.stop_wake();
                     let now = self.now();
@@ -867,9 +1157,33 @@ impl Voice {
                 self.engine = None;
                 self.engine_error = Some(e);
             }
+            Ev::Voiceprint(out) => self.on_voiceprint(out),
         }
         false
     }
+}
+
+/// One line of the call's mic: 16 kHz mono samples as base64 16-bit little-endian PCM.
+fn live_frame(samples: &[f32]) -> Value {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        bytes.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    json!({ "type": "pcm", "data": base64(&bytes) })
+}
+
+/// Standard base64 with padding (its only use here, so no crate for it).
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(ABC[((n >> 18) & 63) as usize] as char);
+        out.push(ABC[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { ABC[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { ABC[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -955,8 +1269,13 @@ fn main() {
     }
     // Let the engine thread finish (a model still loading included) before exiting: tearing ONNX Runtime
     // down under it crashes.
+    let vp_thread = voice.vp_thread.take();
     drop(voice);
     if let Some(h) = engine_thread {
+        let _ = h.join();
+    }
+    // The voice match thread too: it ends once the helper's gone, after any read under way.
+    if let Some(h) = vp_thread {
         let _ = h.join();
     }
 }
@@ -1234,6 +1553,56 @@ mod tests {
         v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
         assert_eq!(v.phase, Phase::Idle, "the take ends");
         assert!(v.source.is_none(), "the microphone is off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn live_mic_frames_are_base64_pcm16() {
+        assert_eq!(live_frame(&[1.0 / 32767.0, 2.0 / 32767.0]), json!({ "type": "pcm", "data": "AQACAA==" }));
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"Man"), "TWFu");
+    }
+
+    #[test]
+    fn in_live_mode_a_tap_is_reported_and_no_take_starts() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "live_mode", true);
+        let now = v.now();
+        v.tick_keys(now, keys::Held { mods: v.chord, altgr: false });
+        assert_eq!(v.phase, Phase::Armed);
+        assert!(v.source.is_none(), "no take: the call has its own mic");
+        v.tick_keys(now + 0.05, keys::Held { mods: 0, altgr: false });
+        v.tick_keys(now + 0.2, keys::Held { mods: 0, altgr: false });
+        assert_eq!(v.phase, Phase::Idle, "letting go is the tap that opens or hangs up the call");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn in_live_mode_the_wake_phrase_opens_a_call_instead_of_a_take() {
+        let (mut v, jobs, wav) = voice();
+        wake_cmd(&mut v, "live_mode", true);
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
+        let job = heard_something(&mut v, &jobs);
+        v.handle(Ev::Text { take: job.take, text: "Hey Jarvis, what time".into(), last: false, wake: true });
+        assert_eq!(v.phase, Phase::Idle);
+        assert!(v.source.is_none(), "the call's own mic takes over");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn the_wake_phrase_waits_while_a_call_has_the_mic() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "live_mode", true);
+        wake_cmd(&mut v, "wake", true);
+        v.live_wanted = true;
+        v.tick();
+        assert_eq!(v.phase, Phase::Idle);
+        v.live_wanted = false;
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
         let _ = std::fs::remove_file(wav);
     }
 }

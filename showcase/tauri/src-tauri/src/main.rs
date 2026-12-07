@@ -1832,6 +1832,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         // Live mode (a Gemini Live call, switched on by voice_config's live): live_capture streams the open call's mic
         // (echo-cancelled 16 kHz PCM, back as live_pcm). macOS helper only.
         Some("live_capture") => to_voice(app, &json!({ "cmd": "live_capture", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
+        // Voice match (voicematch.mjs): load the speaker model, set or clear his voiceprint, record or stop a sample.
+        Some("voice_match") => {
+            let mut m = msg.clone();
+            m["cmd"] = json!("voice_match");
+            to_voice(app, &m);
+        }
         // `jarvis --talk` (Linux): start a take, or send the one under way.
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Jarvis is answering or speaking: the wake word waits, so it can't wake itself.

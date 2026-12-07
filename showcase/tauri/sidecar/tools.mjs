@@ -255,7 +255,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, voiceMatch = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1231,6 +1231,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
       description: 'End the running focus block early, when they say they\'re done or want to stop.',
       parameters: z.object({}),
       execute: async () => focus.stop(),
+    }] : []),
+    ...(voiceMatch ? [{
+      name: 'learn_voice',
+      description: `Voice match: learn ${userName}'s voice from spoken samples, the way Siri's and Bixby's voice setup does, so that in a Live call on speakers only their voice cuts you off (not your own voice coming back through the mic, and not someone else's). action learn (the default) starts a guided recording on screen: they press Record, then read a line out, 10 times unless they ask for another number (count, up to 20). Running it again any time adds more samples and makes the match surer. status: how many samples are kept and whether it's on. forget: delete every sample, only when they ask.`,
+      parameters: z.object({ action: z.enum(['learn', 'status', 'forget']).optional(), count: z.number().optional() }),
+      execute: async ({ action = 'learn', count }) => (action === 'status' ? voiceMatch.status() : action === 'forget' ? voiceMatch.forget() : voiceMatch.learn(count)),
     }] : []),
   ];
 

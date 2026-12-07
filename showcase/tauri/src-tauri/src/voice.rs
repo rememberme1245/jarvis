@@ -265,6 +265,10 @@ fn live_line(msg: &Value) -> Option<Value> {
         Some("highlight") => Some(json!({ "type": "highlight", "area": msg.get("area") })),
         // The Mac is going to sleep: the sidecar hangs up an open Live call.
         Some("sleep") => Some(json!({ "type": "system_sleep" })),
+        // Voice match (voicematch.mjs): the model loaded, a sample's voiceprint, and in a call how sure it is that's him.
+        Some("voice_match") => Some(json!({ "type": "voice_match", "ready": msg.get("ready"), "error": msg.get("error") })),
+        Some("voice_sample") => Some(json!({ "type": "voice_sample", "print": msg.get("print"), "error": msg.get("error") })),
+        Some("voice_me") => Some(json!({ "type": "voice_me", "score": msg.get("score") })),
         _ => None,
     }
 }
@@ -354,6 +358,7 @@ mod tests {
     #[test]
     fn sleep_goes_to_the_sidecar_as_system_sleep() {
         assert_eq!(live_line(&json!({ "type": "sleep" })), Some(json!({ "type": "system_sleep" })));
+        assert_eq!(live_line(&json!({ "type": "voice_me", "score": 0.8 })), Some(json!({ "type": "voice_me", "score": 0.8 })));
     }
 
     #[test]

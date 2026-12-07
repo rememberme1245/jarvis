@@ -1,6 +1,15 @@
 {
   "updates": [
     {
+      "version": "0.2.14",
+      "date": "2026-12-08",
+      "items": [
+        { "kind": "new", "title": "Live calls on Windows", "text": "Gemini Live now works on Windows: talk over Jarvis any time and it stops to listen." },
+        { "kind": "improved", "title": "Echo guard", "text": "On speakers, Jarvis's own voice no longer counts as you cutting in." },
+        { "kind": "new", "title": "Voice match", "text": "Teach Jarvis your voice with ten samples, and only you can cut it off in Live calls." }
+      ]
+    },
+    {
       "version": "0.2.12",
       "date": "2026-11-27",
       "items": [
