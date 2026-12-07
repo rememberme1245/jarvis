@@ -4,6 +4,9 @@
 # goes out for macOS and Windows either way, just without Linux files. CI (ci.yml) builds and tests on Linux, macOS and
 # Windows for every push and pull request.
 #
+# This fork (rememberme1245/jarvis) builds only the Windows installer: see the matrix below. The macOS and Linux steps
+# stay in the file (they're skipped on Windows) so upstream changes still merge cleanly.
+#
 # Signing is optional. With the Apple secrets (APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, KEYCHAIN_PASSWORD, and
 # APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID for notarizing) the Mac builds are signed and notarized. Without them but with
 # MACOS_CERT_P12 and MACOS_CERT_PASSWORD (the "Jarvis Self-Signed" code-signing certificate, a base64 .p12) they're
@@ -37,21 +40,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bundles: app,dmg
+          # Fork: Windows only (jnngd runs Jarvis on Windows, and it's the quickest leg). Upstream also builds
+          # aarch64-apple-darwin and x86_64-apple-darwin (macos-latest, app,dmg) and x86_64-unknown-linux-gnu
+          # (ubuntu-24.04, appimage,deb,rpm, beta).
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-          # Ubuntu 24.04: ONNX Runtime's prebuilt library (the voice helper) needs glibc 2.38, so this is the oldest
-          # base it links on, and the oldest distros it runs on (Ubuntu 24.04, Fedora 39, Debian 13).
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
-            beta: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.beta == true }}
     timeout-minutes: 60
