@@ -2380,7 +2380,8 @@ const voiceConfig = () => {
 // Voice match (voicematch.mjs, Windows): his voice learnt from spoken samples, so in a Live call on speakers only he
 // cuts her off. The samples stay in the data folder; a (re)started voice helper gets the model and his voiceprint.
 voiceMatch = createVoiceMatch({
-  send: (m) => send(m), ask: (o, s) => ask(o, s), file: path.join(DATA_DIR, 'voiceprint.json'),
+  // The steps go on the overlay's voice card (ink.js), never the speech bubble a reply would take over.
+  send: (m) => send(m), show: (m) => ui({ kind: 'voice_card', ...m }), file: path.join(DATA_DIR, 'voiceprint.json'),
   log: (...a) => console.error('[voicematch]', ...a),
   // Never record her own voice: a sample waits until the reply has been said.
   quiet: () => !wakeHeld,
@@ -3034,6 +3035,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
   else if (m.type === 'voice_match' || m.type === 'voice_sample') voiceMatch?.onHelper(m);
+  else if (m.type === 'voice_card') voiceMatch?.onCard(String(m.op ?? 'close')); // its Record, Stop, OK or x
   else if (m.type === 'voice_me') liveCall.me(m.score);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
   else if (m.type === 'write_tap') onWriteTap();

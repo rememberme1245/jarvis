@@ -1234,7 +1234,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
     }] : []),
     ...(voiceMatch ? [{
       name: 'learn_voice',
-      description: `Voice match: learn ${userName}'s voice from spoken samples, the way Siri's and Bixby's voice setup does, so that in a Live call on speakers only their voice cuts you off (not your own voice coming back through the mic, and not someone else's). action learn (the default) starts a guided recording on screen: they press Record, then read a line out, 10 times unless they ask for another number (count, up to 20). Running it again any time adds more samples and makes the match surer. status: how many samples are kept and whether it's on. forget: delete every sample, only when they ask.`,
+      description: `Voice match: learn ${userName}'s voice from spoken samples, the way Siri's and Bixby's voice setup does, so that in a Live call on speakers only their voice cuts you off (not your own voice coming back through the mic, and not someone else's). action learn (the default) pins a voice card on screen that your replies never cover: they press Record on it, then read the line it shows, 10 times unless they ask for another number (count, up to 20). Running it again any time adds more samples and makes the match surer. status: how many samples are kept and whether it's on. forget: delete every sample, only when they ask.`,
       parameters: z.object({ action: z.enum(['learn', 'status', 'forget']).optional(), count: z.number().optional() }),
       execute: async ({ action = 'learn', count }) => (action === 'status' ? voiceMatch.status() : action === 'forget' ? voiceMatch.forget() : voiceMatch.learn(count)),
     }] : []),

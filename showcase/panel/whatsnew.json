@@ -1,6 +1,13 @@
 {
   "updates": [
     {
+      "version": "0.2.16",
+      "date": "2026-12-08",
+      "items": [
+        { "kind": "fixed", "title": "Voice samples card", "text": "Voice samples get their own pinned card with a Record button that replies can't cover." }
+      ]
+    },
+    {
       "version": "0.2.15",
       "date": "2026-12-08",
       "items": [

@@ -2235,6 +2235,123 @@
     if (remOpen()) remRelayout();
   }
 
+  // ---------------------------------------------------------------- the voice card: learning his voice (voicematch.mjs)
+  // The line to read, Record and Stop, and how many samples are in, on a card of its own (part 'voice', local and
+  // pinned): replies, new drawings, other windows, Esc and Clear all leave it up; only its buttons or its x answer it,
+  // and the sidecar closes it when the run ends. Regression (0.2.15): these steps were prompts in the speech bubble,
+  // the reply that started them streamed into that same bubble and replaced the prompt, so Record never showed.
+  const VC_W = 400, VC_PART = 'voice', VC_BTN = 32, PHRASEF = `500 15px ${MONO}`;
+  const VC = { m: null, s: {}, down: null, downAt: 0 };
+  const vcOpen = () => !!VC.m && VC.m.alive && !VC.m.leaving;
+  // Rows in card coordinates (from its top left): heading, progress pips, the line to read, what happened, what to do,
+  // the buttons.
+  function vcLayout(s) {
+    const tw = VC_W - 36, L = { btns: [] };
+    let y = 26 + 14;
+    L.head = { rows: wrapRows(s.head || 'Voice match', tw, HEADF, 2), y };
+    y += L.head.rows.length * 22;
+    if (s.of > 0) { const n = Math.min(20, s.of | 0); L.pips = { y: y + 4, n, got: clamp(s.got | 0, 0, n) }; y += 16; }
+    if (s.phrase) { const rows = wrapRows(`"${s.phrase}"`, tw - 26, PHRASEF, 5); y += 10; L.phrase = { rows, y, h: rows.length * 22 + 18 }; y += L.phrase.h; }
+    const line = (key, str, indent = 0) => { if (!str) return; const rows = wrapRows(str, tw - indent, SMALL, 4); y += 8; L[key] = { rows, y }; y += rows.length * 16; };
+    line('good', s.good); line('note', s.note); line('status', s.status, s.listening ? 22 : 0);
+    let x = 18;
+    for (const bt of (s.buttons ?? []).slice(0, 3)) {
+      const text = String(bt.text ?? bt.id), w = Math.round(textW(text, CHIP(1.15)) + 40);
+      if (!L.btns.length) y += 14;
+      L.btns.push({ id: String(bt.id), text, x, y, w });
+      x += w + 10;
+    }
+    if (L.btns.length) y += VC_BTN;
+    L.h = y + 16;
+    return L;
+  }
+  function vcDraw(b, l, t) {
+    const x = this.x, y = this.y, w = VC_W, L = this.L, h = L.h, cw = this.ready ? w : this.cw, ch = this.ready ? h : this.ch, s = VC.s;
+    if (cw < 4) return;
+    chrome(b, x, y, cw, ch, { edge: s.listening ? TONES.coral : ACC });
+    if (!this.ready) return;
+    const age = t - this.changed;
+    b.fillStyle = 'rgba(120,255,226,0.06)'; b.fillRect(x + 2, y + 2, w - 4, 24);
+    b.fillStyle = DEEP; b.fillRect(x + 2, y + 26, w - 4, 1);
+    [0, 1].forEach((k) => { b.fillStyle = k ? DEEP : ACC; b.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
+    typed(b, 'voice match', x + w / 2, y + 17, `500 10px ${MONO}`, DIM, (t - this.opened) / 0.4, { anchor: 'middle' });
+    const cx = x + w - 18, cy = y + 13;
+    b.fillStyle = this.hoverId === 'close' ? HOT : DIM; for (let k = -3; k <= 3; k++) { b.fillRect(cx + k - 1, cy + k - 1, 2, 2); b.fillRect(cx + k - 1, cy - k - 1, 2, 2); }
+    L.head.rows.forEach((r, i) => typed(b, r, x + 18, y + L.head.y + 18 + i * 22, HEADF, TEXT, (age - i * 0.15) / 0.35));
+    // One pip per sample: lit once it's in, the one being recorded blinking.
+    if (L.pips) for (let i = 0; i < L.pips.n; i++) {
+      const lit = i < L.pips.got, now_ = i === L.pips.got && s.listening && Math.floor(t * 3) % 2 === 0;
+      b.fillStyle = lit ? ACC : now_ ? TONES.coral : DEEP; b.fillRect(x + 18 + i * 14, y + L.pips.y, 10, 6);
+    }
+    if (L.phrase) {
+      const p = L.phrase;
+      b.fillStyle = rgba(ACC, 0.07); b.fillRect(x + 18, y + p.y, w - 36, p.h);
+      b.fillStyle = s.listening ? TONES.coral : ACC; b.fillRect(x + 18, y + p.y, 2, p.h);
+      wrapped(b, p.rows, x + 32, y + p.y + 25, 22, PHRASEF, TEXT, (age - 0.15) / 0.6);
+    }
+    if (L.good) wrapped(b, L.good.rows, x + 18, y + L.good.y + 12, 16, SMALL, ACC, (age - 0.1) / 0.3);
+    if (L.note) wrapped(b, L.note.rows, x + 18, y + L.note.y + 12, 16, SMALL, TONES.coral, (age - 0.1) / 0.3);
+    if (L.status) {
+      let sx = x + 18;
+      if (s.listening) {
+        // A recording light: a solid dot with a ring going out from it.
+        const u = (t * 1.2) % 1, dy = y + L.status.y + 8;
+        b.fillStyle = TONES.coral; b.fillRect(sx + 3, dy - 3, 6, 6);
+        l.save(); l.globalAlpha *= 1 - u; l.strokeStyle = TONES.coral; l.lineWidth = 1.5; l.beginPath(); l.arc(sx + 6, dy, 4 + u * 7, 0, Math.PI * 2); l.stroke(); l.restore();
+        sx += 22;
+      }
+      wrapped(b, L.status.rows, sx, y + L.status.y + 12, 16, SMALL, s.listening ? TEXT : DIM, (age - 0.25) / 0.4);
+    }
+    for (const bt of L.btns) {
+      chip(b, x + bt.x, y + bt.y, bt.w, VC_BTN, bt.text, age - 0.3, { k: 1.15, hover: this.hoverId === bt.id, down: VC.down === bt.id && now() - VC.downAt < 0.15, color: bt.id === 'record' || bt.id === 'ok' ? ACC : MID });
+    }
+  }
+  // Grown taller than the room below it: up a little, so its buttons stay on screen.
+  function vcFit(c) {
+    const S = scr(), top = c.y + c.dy, want = clamp(top, S[1] + 4, Math.max(S[1] + 4, S[3] - c.L.h - 64));
+    c.y += want - top;
+  }
+  function vcClose() { if (!vcOpen()) return; const c = VC.m; c.pinned = false; fadeOut([c]); }
+  // From the sidecar: { head, phrase, got, of, good, note, status, listening, buttons: [{ id, text }] }, or { close }.
+  async function voiceCard(s = {}) {
+    if (s.close) { VC.s = {}; vcClose(); return; }
+    const was = VC.s;
+    VC.s = s;
+    if (s.listening && !was.listening) sfx('listen');
+    else if (s.good && s.good !== was.good) sfx('done');
+    else if (s.note && s.note !== was.note) sfx('error');
+    const update = () => { const c = VC.m; c.L = vcLayout(s); c.changed = now(); vcFit(c); touch(1.5); };
+    if (vcOpen()) { update(); return; }
+    await fontsReady();
+    if (vcOpen()) { update(); return; }
+    if (VC.s !== s) return; // closed or replaced while the fonts loaded
+    const L = vcLayout(s), [x, y] = place(VC_W, L.h, VC_PART);
+    const c = VC.m = add({ z: 3, part: VC_PART, local: true, pinned: true, keep: true, card: true, kind: 'voice', x, y, L, cw: 0, ch: 0, p: 1, ready: false, opened: Infinity, changed: Infinity,
+      box() { return [this.x - 4, this.y - 4, VC_W + 8, this.L.h + 14]; },
+      draw: vcDraw,
+      // Listening: the light pulses and the pip blinks, so it keeps repainting.
+      live: () => !!VC.s.listening,
+      hits() {
+        const { x: cx, y: cy } = this;
+        return [...this.L.btns.map((bt) => ({ rect: [cx + bt.x, cy + bt.y, bt.w, VC_BTN + 3], kind: 'pick', id: bt.id, part: VC_PART })),
+          { rect: [cx + VC_W - 30, cy + 2, 28, 22], kind: 'pick', id: 'close', part: VC_PART }, { rect: [cx, cy, VC_W - 32, 26], kind: 'drag', part: VC_PART },
+          { rect: [cx, cy, VC_W, this.L.h], kind: 'card', part: VC_PART }];
+      },
+    });
+    c.pick = (id) => {
+      VC.down = id; VC.downAt = now();
+      sfx(id === 'close' ? 'tick' : 'pip');
+      R.ink.send?.({ type: 'voice_card', op: id });
+      if (id === 'close') vcClose();
+      touch(0.5);
+    };
+    vcFit(c);
+    sfx('page');
+    await tween(0.3, (u) => { const e = ease(u); c.cw = VC_W * e; c.ch = c.L.h * e; });
+    c.ready = true; c.opened = c.changed = now();
+    touch(2);
+  }
+
   // ---------------------------------------------------------------- hit areas: buttons, card close, card drag, links
   let drag = null, hovered = null, sizing = null;
   // Zoom limits for a card: never smaller than 60 %, never bigger than the screen.
@@ -2368,6 +2485,8 @@
     // 0 only updates it if it's open; toggle closes it if it's open.
     reminders,
     get reminding() { return remOpen(); },
+    // The voice card (voicematch.mjs): { head, phrase, got, of, good, note, status, listening, buttons } or { close }.
+    voiceCard,
     // Pinned cards stay put on purpose: they don't count, so Esc still sends Jarvis away with one up.
     get busy() { return G.playing || marks.some((m) => m.alive && !m.pinned); },
     get playing() { return G.playing; },

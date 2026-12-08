@@ -578,6 +578,8 @@
     else if (m.kind === 'voice') onVoice(m);
     else if (m.kind === 'live') onLive(m);
     else if (m.kind === 'list') Jarvis.ink?.reminders(m);
+    // Learning his voice: its own pinned card, which no reply covers (ink.js, voicematch.mjs).
+    else if (m.kind === 'voice_card') Jarvis.ink?.voiceCard?.(m);
     else if (m.kind === 'front_window') Jarvis.sidebar?.front(m);
   };
 
