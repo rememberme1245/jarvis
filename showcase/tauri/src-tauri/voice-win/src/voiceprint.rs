@@ -2,7 +2,8 @@
 // export from sherpa-onnx, downloaded by the app) turns a stretch of speech into a voiceprint: 512 numbers that point
 // the same way for the same person (cosine about 0.8 to 0.9 over a second or more) and not for others (about 0.1 to
 // 0.35). The app keeps the owner's samples (voicematch.mjs) and sends their average back; in a Live call the helper
-// scores the mic's last second against it now and then (voice_me lines), so only the owner cuts Jarvis off.
+// scores the mic's last second against it now and then (voice_me lines), so only the owner cuts Jarvis off. With the
+// wake word locked to him, "Hey Jarvis" and what follows it are checked the same way before it wakes (main.rs, Check).
 // Its own thread, like the speech engine: the hotkey loop never waits on it.
 
 use crate::{log, Ev, RATE};
@@ -31,12 +32,16 @@ pub enum Job {
     Sample(Vec<f32>),
     /// The call's last moments: how much they sound like the owner.
     Score(Vec<f32>),
+    /// The wake phrase (and what came after it) for one take: is it the owner? Always answered, never skipped.
+    Check(u64, Vec<f32>),
 }
 
 pub enum Out {
     Loaded(Result<(), String>),
     Sample(Result<Vec<f32>, String>),
     Score(f32),
+    /// The wake phrase's score for its take, or why there isn't one (no model, no voiceprint, a failed read).
+    Check(u64, Result<f32, String>),
 }
 
 pub fn spawn(tx: Sender<Ev>) -> (Sender<Job>, thread::JoinHandle<()>) {
@@ -83,6 +88,11 @@ pub fn spawn(tx: Sender<Ev>) -> (Sender<Job>, thread::JoinHandle<()>) {
                         _ => None,
                     },
                     Job::Score(_) => None,
+                    Job::Check(take, audio) => Some(Out::Check(take, match (model.as_mut(), print.as_ref()) {
+                        (Some((_, m)), Some(p)) => m.embed(&audio).and_then(|e| if e.len() == p.len() { Ok(cosine(&e, p)) } else { Err("the voiceprint is from another model".into()) }),
+                        (None, _) => Err("the voice match model isn't loaded".into()),
+                        (_, None) => Err("no voiceprint".into()),
+                    })),
                 };
                 if let Some(out) = out {
                     if tx.send(Ev::Voiceprint(out)).is_err() {
@@ -142,6 +152,25 @@ pub fn rms(x: &[f32]) -> f32 {
         return 0.0;
     }
     (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+}
+
+/// The part of a stretch with a voice in it: the quiet before and after is cut (a tenth of a second is kept each side),
+/// but never to less than MIN_AUDIO when there's that much. All of it when nothing in it reaches `loud`.
+pub fn voiced(x: &[f32], loud: f32) -> &[f32] {
+    const STEP: usize = RATE as usize / 50;
+    const PAD: usize = RATE as usize / 10;
+    let frames = x.len() / STEP;
+    let is_loud = |f: usize| rms(&x[f * STEP..(f + 1) * STEP]) >= loud;
+    let (Some(first), Some(last)) = ((0..frames).find(|&f| is_loud(f)), (0..frames).rev().find(|&f| is_loud(f))) else {
+        return x;
+    };
+    let mut start = (first * STEP).saturating_sub(PAD);
+    let mut end = ((last + 1) * STEP + PAD).min(x.len());
+    if end - start < MIN_AUDIO {
+        end = (start + MIN_AUDIO).min(x.len());
+        start = end.saturating_sub(MIN_AUDIO);
+    }
+    &x[start..end]
 }
 
 fn mel(f: f64) -> f64 {
@@ -308,6 +337,17 @@ mod tests {
     }
 
     #[test]
+    fn voiced_cuts_the_quiet_around_a_voice() {
+        let quiet = vec![0.0f32; RATE as usize];
+        let x: Vec<f32> = [quiet.clone(), vec![0.1; RATE as usize], quiet.clone()].concat();
+        assert_eq!(voiced(&x, 0.01).len(), RATE as usize + 2 * (RATE as usize / 10));
+        let short: Vec<f32> = [quiet.clone(), vec![0.1; RATE as usize / 5], quiet.clone()].concat();
+        assert_eq!(voiced(&short, 0.01).len(), MIN_AUDIO, "a short word keeps enough around it to be read");
+        assert_eq!(voiced(&quiet, 0.01).len(), quiet.len(), "nothing loud: all of it");
+        assert!(voiced(&[], 0.01).is_empty());
+    }
+
+    #[test]
     fn a_sample_with_no_model_says_so() {
         let (tx, rx) = mpsc::channel();
         let (jobs, _thread) = spawn(tx);
@@ -318,5 +358,11 @@ mod tests {
         }
         jobs.send(Job::Score(vec![0.1; MIN_AUDIO])).unwrap();
         assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "no score without a model and a print");
+        // The wake phrase's check always answers, so the wake word can fall back to waking as before.
+        jobs.send(Job::Check(7, vec![0.1; MIN_AUDIO])).unwrap();
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).expect("an answer") {
+            Ev::Voiceprint(Out::Check(7, Err(e))) => assert!(e.contains("isn't loaded")),
+            _ => panic!("expected a failed check"),
+        }
     }
 }

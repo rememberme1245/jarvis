@@ -140,7 +140,7 @@ const DEFAULTS = {
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
-  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
+  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, wakeMyVoice: true, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
   voiceMode: DEFAULT_VOICE_MODE, // how I talk: 'classic' (speech to text, the brain, text to speech) or 'live' (a Gemini Live call)
   liveVoice: null, // the Gemini Live voice (a prebuilt one); null follows the look's Gemini voice
   liveModel: DEFAULT_LIVE_MODEL, // the Gemini Live model
@@ -2350,6 +2350,8 @@ function panelState() {
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
       on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
+      // "Only my voice wakes Jarvis" (Windows, voice match): on unless switched off; it only works once samples exist.
+      wakeMine: WIN && voiceMatch ? { on: config.wakeMyVoice !== false, ready: !!voiceMatch.on } : null,
       // The mic picker: what the voice helper lists, the pick ('' is automatic) and the mic automatic uses now.
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
@@ -2383,6 +2385,8 @@ voiceMatch = createVoiceMatch({
   // The steps go on the overlay's voice card (ink.js), never the speech bubble a reply would take over.
   send: (m) => send(m), show: (m) => ui({ kind: 'voice_card', ...m }), file: path.join(DATA_DIR, 'voiceprint.json'),
   log: (...a) => console.error('[voicematch]', ...a),
+  // The wake word: only his voice wakes me (the Listening page's "Only my voice wakes Jarvis"); wakeVoiceMin tunes the bar.
+  wakeLock: () => ({ on: config.wakeMyVoice !== false, min: config.wakeVoiceMin }),
   // Never record her own voice: a sample waits until the reply has been said.
   quiet: () => !wakeHeld,
   busyWith: () => (!(VOICE_OK && (liveTalk() || (config.voice && voiceReady())))
@@ -2728,6 +2732,10 @@ async function onMenu(id, via) {
   else if (id.startsWith('listensecs:') && LISTEN_SECS.includes(Number(id.slice(11)))) { config.listenSecs = Number(id.slice(11)); saveConfig(); menu(); }
   else if (id === 'snoozelisten') { config.snoozeListen = !config.snoozeListen; saveConfig(); menu(); }
   else if (id === 'wakeword' && WAKE_OK) { config.wakeWord = !config.wakeWord; saveConfig(); agentStale = true; voiceConfig(); menu(); }
+  else if (id === 'wakemine' && WIN && voiceMatch) {
+    if (!voiceMatch.on) { say('First I need your voice samples: ask me to learn your voice.', 'concerned'); menu(); return; }
+    config.wakeMyVoice = config.wakeMyVoice === false; saveConfig(); voiceMatch.wake(); menu();
+  }
   else if (id === 'wakename' && WAKE_OK) {
     const typed = await ask({ prompt: `Wake word: what should come after "Hey"? (now ${wakeName(config)}; leave empty for Jarvis)`, placeholder: 'Jarvis' });
     if (typed == null) return;
@@ -3020,6 +3028,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
   // Voice match (voicematch.mjs, livecall.mjs): the helper's answers, the voice card's clicks and a call's scores.
   // Before the voice catch-all below: there they were taken by onVoice and never reached these (0.2.14 to 0.2.16).
+  else if (m.type === 'wake_voice') console.error('[wake] voice match', m.score ?? m.error, 'needs', m.min, m.ok ? 'woke' : 'ignored'); // for tuning wakeVoiceMin
   else if (m.type === 'voice_match' || m.type === 'voice_sample') voiceMatch?.onHelper(m);
   else if (m.type === 'voice_card') voiceMatch?.onCard(String(m.op ?? 'close')); // its Record, Stop, OK or x
   else if (m.type === 'voice_me') liveCall.me(m.score);

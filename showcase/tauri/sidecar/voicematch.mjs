@@ -25,6 +25,10 @@ export const SAMPLES = { first: 10, most: 20, keep: 60, needed: 3 };
 // A sample unlike the others (someone else, the TV, a cough) is left out. Checked on this model: the same voice scores
 // about 0.8 to 0.9 against its own samples, other voices under 0.35.
 export const ODD_ONE = 0.45;
+// The wake word, locked to his voice (the Listening page's "Only my voice wakes Jarvis"): the score "Hey Jarvis" and
+// what follows it need against his voiceprint, the same bar as a Live call's cut-in (livecall.mjs, ECHO.me.min). The
+// settings file's wakeVoiceMin overrides it; the voice helper logs each score (wake_voice) to tune it by.
+export const WAKE_MIN = 0.4;
 // No click on the card for this long ends the run and closes it, so a card nobody is looking at can't hold the run
 // (and the mic's turn) forever. The last card (the result) goes by itself sooner.
 export const IDLE_MS = 15 * 60_000;
@@ -83,11 +87,12 @@ export const problemText = (code) => PROBLEMS[code] ?? "That one didn't record."
  * send: a message to the shell (it goes on to the voice helper). show: the overlay's voice card, drawn or updated with
  * { head, phrase, got, of, good, note, status, listening, buttons }, or { close: true }; a click on it comes back
  * through onCard(id). quiet(): Jarvis isn't saying anything (a sample must never record her voice). busyWith(): why a
- * recording can't start now (a Live call has the mic), or null.
+ * recording can't start now (a Live call has the mic), or null. wakeLock(): { on, min } for the wake word: on lets
+ * only his voice wake Jarvis while voice match is on; min is the score it needs (WAKE_MIN when unset).
  */
 export function createVoiceMatch({ send, show, file, log = () => {}, download = downloadModel, ready = isReady, dir = () => modelDir(SPEAKER_MODEL),
   quiet = () => true, busyWith = () => null, wait = (ms) => new Promise((r) => setTimeout(r, ms)), now = () => new Date().toISOString(),
-  idleMs = IDLE_MS, resultMs = RESULT_MS }) {
+  idleMs = IDLE_MS, resultMs = RESULT_MS, wakeLock = () => ({ on: true }) }) {
   let data = load(), learning = false, finished = Promise.resolve();
   let shown = null, clicked = null; // the card as last drawn; who waits for its next click
   const waiters = new Set();
@@ -152,6 +157,14 @@ export function createVoiceMatch({ send, show, file, log = () => {}, download = 
       send({ type: 'voice_match', op: 'model', path: modelFile() });
       send({ type: 'voice_match', op: 'print', print: average(prints()) });
     } else send({ type: 'voice_match', op: 'print', print: null });
+    wake();
+  }
+
+  /** Tells the helper whether only his voice wakes Jarvis: needs voice match on (and the helper his voiceprint). */
+  function wake() {
+    const w = wakeLock() ?? {};
+    const min = Number(w.min);
+    send({ type: 'voice_match', op: 'wake', on: isOn() && w.on !== false, min: w.min != null && w.min !== '' && Number.isFinite(min) && min > -1 && min < 1 ? min : WAKE_MIN });
   }
 
   function status() {
@@ -251,5 +264,5 @@ export function createVoiceMatch({ send, show, file, log = () => {}, download = 
     closeCard();
   }
 
-  return { learn, status, forget, sync, onHelper, onCard, get learning() { return learning; }, get on() { return isOn(); }, get finished() { return finished; }, get count() { return data.samples.length; } };
+  return { learn, status, forget, sync, wake, onHelper, onCard, get learning() { return learning; }, get on() { return isOn(); }, get finished() { return finished; }, get count() { return data.samples.length; } };
 }

@@ -1,6 +1,13 @@
 {
   "updates": [
     {
+      "version": "0.2.18",
+      "date": "2026-12-08",
+      "items": [
+        { "kind": "new", "title": "Wake word knows your voice", "text": "With your voice samples saved, only your voice wakes me. The switch is under Listening." }
+      ]
+    },
+    {
       "version": "0.2.17",
       "date": "2026-12-08",
       "items": [
@@ -492,13 +499,6 @@
       "date": "2026-11-08",
       "items": [
         { "kind": "fixed", "title": "Drawings follow the screen", "text": "When the page changes under a drawing, Roamies wipes it, in any app." }
-      ]
-    },
-    {
-      "version": "0.1.22",
-      "date": "2026-11-08",
-      "items": [
-        { "kind": "fixed", "title": "Stop really stops", "text": "After you hit Stop, leftover tool labels no longer hang around." }
       ]
     }
   ]

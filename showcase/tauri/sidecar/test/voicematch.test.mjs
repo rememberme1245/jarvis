@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { average, cosine, createVoiceMatch, ODD_ONE, PHRASES, SAMPLES, unit } from '../voicematch.mjs';
+import { average, cosine, createVoiceMatch, ODD_ONE, PHRASES, SAMPLES, unit, WAKE_MIN } from '../voicematch.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-voicematch-'));
 const file = path.join(dir, 'voiceprint.json');
@@ -49,7 +49,7 @@ function rig({ prints = [], answers = [], busy = null, clicks = true, idleMs, qu
   assert.equal(vm.on, false);
   assert.match(vm.status(), /No voice samples/);
   vm.sync();
-  assert.deepEqual(sent, [{ type: 'voice_match', op: 'print', print: null }]);
+  assert.deepEqual(sent, [{ type: 'voice_match', op: 'print', print: null }, { type: 'voice_match', op: 'wake', on: false, min: WAKE_MIN }]);
 }
 
 // Four good samples: each one is a card with the line to read and Record, then a listening card; they're kept,
@@ -166,13 +166,28 @@ function rig({ prints = [], answers = [], busy = null, clicks = true, idleMs, qu
   assert.equal(vm.learning, false);
 }
 
+// The wake word: once voice match is on, only his voice wakes Jarvis unless the setting is off; wakeVoiceMin tunes it.
+{
+  const wakeOf = (lock) => {
+    const sent = [];
+    const vm = createVoiceMatch({ send: (m) => sent.push(m), show: () => {}, file, dir: () => dir, ready: () => true, wakeLock: lock });
+    vm.sync();
+    return sent.filter((m) => m.op === 'wake').at(-1);
+  };
+  assert.deepEqual(wakeOf(undefined), { type: 'voice_match', op: 'wake', on: true, min: WAKE_MIN }, 'on by default once samples exist');
+  assert.deepEqual(wakeOf(() => ({ on: false })), { type: 'voice_match', op: 'wake', on: false, min: WAKE_MIN }, 'switched off');
+  assert.equal(wakeOf(() => ({ on: true, min: 0.55 })).min, 0.55, 'a tuned bar');
+  assert.equal(wakeOf(() => ({ on: true, min: 'loud' })).min, WAKE_MIN, 'a bar that is not a score is ignored');
+  assert.equal(wakeOf(() => ({ on: true, min: 3 })).min, WAKE_MIN);
+}
+
 // Forget: every sample gone, and the helper stops matching.
 {
   const { vm, sent } = rig();
   assert.match(vm.status(), /6 voice samples kept\. Voice match is on/);
   assert.match(vm.forget(), /Deleted every voice sample/);
   assert.equal(vm.count, 0);
-  assert.deepEqual(sent.at(-1), { type: 'voice_match', op: 'print', print: null });
+  assert.deepEqual(sent.slice(-2), [{ type: 'voice_match', op: 'print', print: null }, { type: 'voice_match', op: 'wake', on: false, min: WAKE_MIN }], 'and anyone can wake Jarvis again');
   assert.equal(rig().vm.count, 0, 'forgotten for good');
 }
 

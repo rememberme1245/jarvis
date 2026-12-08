@@ -179,6 +179,13 @@ const WAKE_PREROLL: f64 = 0.3;
 const WAKE_PAUSE: f64 = 0.7;
 const WAKE_LONGEST: f64 = 2.5;
 const WAKE_COOLDOWN: f64 = 2.0;
+// Only his voice wakes it (the app's "Only my voice wakes Jarvis", once his voiceprint is set): the phrase and what came
+// after it, at most this much and without the quiet around it, are scored against his voiceprint first. A check that
+// isn't back this soon (the model still loading) wakes as before. WAKE_MIN is the score it needs when the app doesn't
+// say (its wakeVoiceMin setting): the same bar as a call's cut-in (livecall.mjs, ECHO.me.min).
+const WAKE_CHECK_LONGEST: usize = RATE as usize * 4;
+const WAKE_CHECK_WAIT: f64 = 2.0;
+const WAKE_MIN: f32 = 0.4;
 // Live mode: the call's mic goes out in pieces of at least this many samples (40 ms).
 const LIVE_CHUNK: usize = 640;
 // Voice match: a sample ends this long after the last words (or at the longest), or unheard when nothing is said. In a
@@ -224,6 +231,15 @@ impl NoiseFloor {
 /// What was said, ignoring case and punctuation: a re-read that only moves a comma isn't new words.
 fn words(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The wake phrase heard while only his voice may wake it, waiting on voice match: its take, when to stop waiting, what
+/// was read and what came after the phrase.
+struct WakeCheck {
+    take: u64,
+    until: f64,
+    text: String,
+    rest: String,
 }
 
 /// A voice sample being recorded for voice match: its own mic stream, from Record until a pause after the words.
@@ -282,6 +298,11 @@ struct Voice {
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
+    // Only his voice wakes it (voice_match's wake op; it needs his voiceprint too): the score needed, and the phrase
+    // waiting on its check.
+    wake_lock: bool,
+    wake_min: f32,
+    wake_check: Option<WakeCheck>,
     // Live mode (a Gemini Live call): the chord's tap and the wake phrase open or hang up a call instead of a take, and
     // while the call wants the mic (live_capture) it streams out as PCM lines from its own stream.
     live_mode: bool,
@@ -345,6 +366,9 @@ impl Voice {
             wake_reading: false,
             woke: false,
             wake_words: 0,
+            wake_lock: false,
+            wake_min: WAKE_MIN,
+            wake_check: None,
             live_mode: false,
             live_wanted: false,
             live_buf: Arc::new(Mutex::new(Vec::new())),
@@ -797,6 +821,7 @@ impl Voice {
         self.utter = None;
         self.utter_read = false;
         self.wake_reading = false;
+        self.wake_check = None;
         self.voice_at = now;
         self.heard_at = now;
         match self.open_audio() {
@@ -829,11 +854,19 @@ impl Voice {
         self.take += 1; // a wake read still running is dropped
         self.utter = None;
         self.wake_reading = false;
+        self.wake_check = None;
         self.best.clear();
     }
 
     // Reads each thing said once, and keeps only the last moment of sound while nobody talks.
     fn tick_wake(&mut self, now: f64) {
+        if self.wake_check.as_ref().is_some_and(|c| now >= c.until) {
+            log("wake: the voice check didn't come back in time: waking anyway");
+            if let Some(c) = self.wake_check.take() {
+                self.wake_accept(c.text, c.rest);
+            }
+            return;
+        }
         let quiet = now - self.voice_at >= WAKE_PAUSE;
         if let Some(start) = self.utter {
             if !self.utter_read && !self.wake_reading && (quiet || now - self.utter_at >= WAKE_LONGEST) {
@@ -875,6 +908,58 @@ impl Voice {
             return;
         };
         log(&format!("wake: heard the phrase (distance {})", scan.distance.unwrap_or(0)));
+        if self.wake_lock && self.vp_print {
+            // Only his voice: what was said from the phrase on is checked first. wake_reading stays on meanwhile, so
+            // none of it is dropped and nothing else is read; someone else's "Hey Jarvis" is ignored without a sound.
+            let audio = {
+                let buf = self.buf.lock().unwrap();
+                let said = voiceprint::voiced(&buf[self.utter.unwrap_or(0).min(buf.len())..], SCORE_RMS);
+                said[..said.len().min(WAKE_CHECK_LONGEST)].to_vec()
+            };
+            self.wake_reading = true;
+            self.wake_check = Some(WakeCheck { take: self.take, until: self.now() + WAKE_CHECK_WAIT, text, rest });
+            if self.vp.send(voiceprint::Job::Check(self.take, audio)).is_err() {
+                log("wake: voice match isn't running: waking anyway");
+                if let Some(c) = self.wake_check.take() {
+                    self.wake_accept(c.text, c.rest);
+                }
+            }
+            return;
+        }
+        self.wake_accept(text, rest);
+    }
+
+    /// Voice match's answer for the phrase: it wakes when it's him and is ignored, silently, when it isn't. No answer
+    /// (no model, a failed read) wakes as before, so the wake word never stops working. Each score is logged (and goes
+    /// to the app as wake_voice) so the bar can be tuned.
+    fn on_wake_check(&mut self, take: u64, score: Result<f32, String>) {
+        if take != self.take || self.phase != Phase::Wake || self.wake_check.as_ref().map(|c| c.take) != Some(take) {
+            return;
+        }
+        let Some(c) = self.wake_check.take() else { return };
+        let min = self.wake_min;
+        match score {
+            Ok(s) => {
+                let ok = s >= min;
+                log(&format!("wake: voice match {s:.2} (needs {min:.2}): {}", if ok { "his voice, waking" } else { "not his voice, ignored" }));
+                emit(json!({ "type": "wake_voice", "score": (s as f64 * 100.0).round() / 100.0, "min": (min as f64 * 100.0).round() / 100.0, "ok": ok }));
+                if ok {
+                    self.wake_accept(c.text, c.rest);
+                } else {
+                    self.wake_reading = false;
+                }
+            }
+            Err(e) => {
+                log(&format!("wake: voice match couldn't check ({e}): waking anyway"));
+                emit(json!({ "type": "wake_voice", "score": null, "min": (min as f64 * 100.0).round() / 100.0, "ok": true, "error": e }));
+                self.wake_accept(c.text, c.rest);
+            }
+        }
+    }
+
+    /// The phrase counts: in Live it opens a call; otherwise the rest of the sentence starts a hands-free take.
+    fn wake_accept(&mut self, text: String, rest: String) {
+        self.wake_reading = false;
         if self.live_mode {
             // Live: no take; the app opens a call (as a tap would), and the call's mic takes over.
             self.stop_wake();
@@ -1000,6 +1085,12 @@ impl Voice {
                 log(if self.vp_print { "voice match: on" } else { "voice match: off" });
                 let _ = self.vp.send(voiceprint::Job::Print(print));
             }
+            // The wake word answers only his voice (the app's "Only my voice wakes Jarvis"); min is the score it needs.
+            Some("wake") => {
+                self.wake_lock = msg.get("on").and_then(Value::as_bool) == Some(true);
+                self.wake_min = msg.get("min").and_then(Value::as_f64).filter(|m| (-1.0..=1.0).contains(m)).map_or(WAKE_MIN, |m| m as f32);
+                log(&format!("wake: only his voice {} (needs {:.2})", if self.wake_lock { "on" } else { "off" }, self.wake_min));
+            }
             Some("sample") => self.start_sample(),
             Some("cancel") => self.end_sample(Some("cancelled")),
             _ => {}
@@ -1070,7 +1161,7 @@ impl Voice {
         let _ = self.vp.send(voiceprint::Job::Sample(audio));
     }
 
-    fn on_voiceprint(&self, out: voiceprint::Out) {
+    fn on_voiceprint(&mut self, out: voiceprint::Out) {
         match out {
             voiceprint::Out::Loaded(Ok(())) => emit(json!({ "type": "voice_match", "ready": true })),
             voiceprint::Out::Loaded(Err(e)) => emit(json!({ "type": "voice_match", "ready": false, "error": e })),
@@ -1083,6 +1174,7 @@ impl Voice {
                 emit(json!({ "type": "voice_sample", "error": "unreadable" }));
             }
             // Only while the call's mic is open: a late score after it closed means nothing.
+            voiceprint::Out::Check(take, score) => self.on_wake_check(take, score),
             voiceprint::Out::Score(s) => {
                 if self.live_src.is_some() {
                     emit(json!({ "type": "voice_me", "score": (s as f64 * 100.0).round() / 100.0 }));
@@ -1503,6 +1595,87 @@ mod tests {
         assert!(v.utter.is_none());
         assert!(v.buf.lock().unwrap().len() <= (WAKE_KEEP * RATE as f64) as usize + RATE as usize / 10);
         heard_something(&mut v, &jobs);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    // Wake listening locked to his voice: voice match's checks come to the test, not the model thread.
+    fn locked(v: &mut Voice, min: f64) -> Receiver<voiceprint::Job> {
+        let (vp, checks) = mpsc::channel();
+        v.vp = vp;
+        v.handle(Ev::Cmd(json!({ "cmd": "voice_match", "op": "wake", "on": true, "min": min })));
+        v.vp_print = true; // his voiceprint is set (voice_match's print op)
+        checks
+    }
+
+    // The phrase heard while locked: it waits on its check (the take it was sent for).
+    fn phrase_waits(v: &mut Voice, jobs: &Receiver<Job>, checks: &Receiver<voiceprint::Job>) -> u64 {
+        let job = heard_something(v, jobs);
+        v.handle(Ev::Text { take: job.take, text: "Hey Jarvis, what time".into(), last: false, wake: true });
+        assert_eq!(v.phase, Phase::Wake, "no take before voice match answers");
+        assert!(v.wake_reading, "what was said is kept meanwhile");
+        match checks.try_recv().expect("a voice check") {
+            voiceprint::Job::Check(take, _) => take,
+            _ => panic!("expected a check"),
+        }
+    }
+
+    #[test]
+    fn only_his_voice_wakes_it_when_locked() {
+        let (mut v, jobs, wav) = voice();
+        let checks = locked(&mut v, 0.5);
+        assert!(v.wake_lock && (v.wake_min - 0.5).abs() < 1e-6);
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        let take = phrase_waits(&mut v, &jobs, &checks);
+        v.handle(Ev::Voiceprint(voiceprint::Out::Check(take, Ok(0.2))));
+        assert_eq!(v.phase, Phase::Wake, "someone else: no take, no sound, still listening");
+        assert!(!v.woke && v.wake_check.is_none() && !v.wake_reading);
+        v.voice_at -= WAKE_PAUSE;
+        v.tick();
+        assert!(v.utter.is_none(), "what they said is let go");
+        let take = phrase_waits(&mut v, &jobs, &checks);
+        v.handle(Ev::Voiceprint(voiceprint::Out::Check(take + 1, Ok(0.9))));
+        assert_eq!(v.phase, Phase::Wake, "an answer for another take means nothing");
+        v.handle(Ev::Voiceprint(voiceprint::Out::Check(take, Ok(0.8))));
+        assert_eq!(v.phase, Phase::HandsFree, "his voice wakes it");
+        assert!(v.woke);
+        assert_eq!(v.best, "what time");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_locked_wake_word_still_wakes_when_voice_match_cant_answer() {
+        let (mut v, jobs, wav) = voice();
+        let checks = locked(&mut v, 0.4);
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        let take = phrase_waits(&mut v, &jobs, &checks);
+        v.handle(Ev::Voiceprint(voiceprint::Out::Check(take, Err("the voice match model isn't loaded".into()))));
+        assert_eq!(v.phase, Phase::HandsFree, "a failed check wakes as before");
+        v.cancel();
+        v.wake_cooldown_until = 0.0;
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
+        phrase_waits(&mut v, &jobs, &checks);
+        v.wake_check.as_mut().expect("waiting").until = 0.0;
+        v.tick();
+        assert_eq!(v.phase, Phase::HandsFree, "a check that never comes back wakes too");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn unlocked_or_without_his_voiceprint_the_phrase_wakes_at_once() {
+        let (mut v, jobs, wav) = voice();
+        let checks = locked(&mut v, 0.4);
+        v.vp_print = false; // no voice samples: today's behaviour
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        let job = heard_something(&mut v, &jobs);
+        v.handle(Ev::Text { take: job.take, text: "Hey Jarvis".into(), last: false, wake: true });
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert!(checks.try_recv().is_err(), "no check without his voiceprint");
+        v.handle(Ev::Cmd(json!({ "cmd": "voice_match", "op": "wake", "on": false })));
+        assert!(!v.wake_lock && (v.wake_min - WAKE_MIN).abs() < 1e-6, "no min: the default bar");
         let _ = std::fs::remove_file(wav);
     }
 
