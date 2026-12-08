@@ -3018,6 +3018,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (config.onboarded) ui({ kind: 'greet' });
     agents.sync();
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
+  // Voice match (voicematch.mjs, livecall.mjs): the helper's answers, the voice card's clicks and a call's scores.
+  // Before the voice catch-all below: there they were taken by onVoice and never reached these (0.2.14 to 0.2.16).
+  else if (m.type === 'voice_match' || m.type === 'voice_sample') voiceMatch?.onHelper(m);
+  else if (m.type === 'voice_card') voiceMatch?.onCard(String(m.op ?? 'close')); // its Record, Stop, OK or x
+  else if (m.type === 'voice_me') liveCall.me(m.score);
   else if (m.type?.startsWith('voice')) onVoice(m);
   else if (m.type === 'snap') areaSnap();
   else if (m.type === 'highlight') { if (voiceModeOf(config) !== 'live') onHighlight(m.area); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
@@ -3034,9 +3039,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_look') { if (voiceModeOf(config) === 'live') lookAtArea(liveCall, m.area, { prepare: fitImage, read: (f) => fs.readFile(f), remove: (f) => { fs.unlink(f).catch(() => {}); }, quiet: () => { interruptQuietly('live'); speech.stop(); } }).catch((e) => say(problem('screen', e).text, 'concerned')); else if (typeof m.area?.file === 'string') fs.unlink(m.area.file).catch(() => {}); }
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
-  else if (m.type === 'voice_match' || m.type === 'voice_sample') voiceMatch?.onHelper(m);
-  else if (m.type === 'voice_card') voiceMatch?.onCard(String(m.op ?? 'close')); // its Record, Stop, OK or x
-  else if (m.type === 'voice_me') liveCall.me(m.score);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {

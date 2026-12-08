@@ -1,6 +1,13 @@
 {
   "updates": [
     {
+      "version": "0.2.17",
+      "date": "2026-12-08",
+      "items": [
+        { "kind": "fixed", "title": "Voice match replies", "text": "The voice card hears back from the voice model now, so samples record." }
+      ]
+    },
+    {
       "version": "0.2.16",
       "date": "2026-12-08",
       "items": [
@@ -485,14 +492,6 @@
       "date": "2026-11-08",
       "items": [
         { "kind": "fixed", "title": "Drawings follow the screen", "text": "When the page changes under a drawing, Roamies wipes it, in any app." }
-      ]
-    },
-    {
-      "version": "0.1.22",
-      "date": "2026-11-08",
-      "items": [
-        { "kind": "improved", "title": "Replies start sooner", "text": "I cut the wait before Roamies starts talking, and gave each voice more variety." },
-        { "kind": "improved", "title": "Photo cards fit", "text": "Photo cards now size themselves to the picture." }
       ]
     },
     {
